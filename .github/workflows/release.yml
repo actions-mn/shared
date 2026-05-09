@@ -5,18 +5,20 @@
 #     release:
 #       uses: actions-mn/shared/.github/workflows/release.yml@main
 #       with:
-#         version: '1.2.0'  # Optional, defaults to package.json version
-#         create_release: true
+#         next_version: 'patch'  # major, minor, patch, skip, or explicit x.y.z
 
 name: Release
 
 on:
   workflow_call:
     inputs:
-      version:
-        description: 'Version to release (e.g., 1.2.0, leave empty to use package.json version)'
+      next_version:
+        description: |
+          Next version. Values: x.y.z, major, minor, patch, skip.
+          Defaults to 'patch'.
         required: false
         type: string
+        default: 'patch'
       create_release:
         description: 'Create a GitHub Release'
         required: false
@@ -64,45 +66,44 @@ jobs:
             npm ci && break || sleep 10
           done
 
-      - name: Get version
+      - name: Compute next version
         id: version
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            VERSION="${{ inputs.version }}"
-          else
-            VERSION=$(node -p "require('./package.json').version")
-          fi
-          echo "version=$VERSION" >> $GITHUB_OUTPUT
-          echo "version=$VERSION" >> $GITHUB_STEP_SUMMARY
-          echo "Releasing version: $VERSION"
+          CURRENT=$(node -p "require('./package.json').version")
+          NEXT_INPUT="${{ inputs.next_version }}"
 
-      - name: Update version in package.json
-        if: inputs.version != ''
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+
+          case "$NEXT_INPUT" in
+            major)   NEXT="$((MAJOR + 1)).0.0" ;;
+            minor)   NEXT="$MAJOR.$((MINOR + 1)).0" ;;
+            patch)   NEXT="$MAJOR.$MINOR.$((PATCH + 1))" ;;
+            skip)    NEXT="$CURRENT" ;;
+            *)       NEXT="$NEXT_INPUT" ;;
+          esac
+
+          echo "version=$NEXT" >> "$GITHUB_OUTPUT"
+          echo "version=$NEXT" >> "$GITHUB_STEP_SUMMARY"
+          echo "Releasing: $CURRENT → $NEXT"
+
+      - name: Update package.json version
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          npm version $VERSION --no-git-tag-version
-          git add package.json
-          git config user.email "${{ inputs.git_user_email }}"
-          git config user.name "${{ inputs.git_user_name }}"
-          git commit -m "chore: bump version to v$VERSION"
-
-      - name: Run tests
-        run: npm test
+          npm version "$VERSION" --no-git-tag-version
 
       - name: Build
         run: npm run build
 
-      - name: Commit dist
+      - name: Run tests
+        run: npm test
+
+      - name: Commit and tag
         run: |
           VERSION="${{ steps.version.outputs.version }}"
           git config user.email "${{ inputs.git_user_email }}"
           git config user.name "${{ inputs.git_user_name }}"
-          git add dist
-          git commit -m "chore: build v$VERSION" || echo "No dist changes to commit"
-
-      - name: Create and push tag
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          git add package.json dist
+          git commit -m "chore: release v$VERSION" || echo "No changes to commit"
           git tag -a "v$VERSION" -m "Release v$VERSION"
           git push origin main
           git push origin "v$VERSION"
@@ -110,10 +111,10 @@ jobs:
       - name: Update major version tag
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          MAJOR_VERSION=$(echo "$VERSION" | cut -d. -f1)
-          git tag -f "v$MAJOR_VERSION" "v$VERSION"
-          git push origin "v$MAJOR_VERSION" --force
-          echo "Updated v$MAJOR_VERSION to point to v$VERSION"
+          MAJOR=$(echo "$VERSION" | cut -d. -f1)
+          git tag -f "v$MAJOR" "v$VERSION"
+          git push origin "v$MAJOR" --force
+          echo "Updated v$MAJOR → v$VERSION"
 
       - name: Create GitHub Release
         if: inputs.create_release
