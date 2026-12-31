@@ -1,11 +1,22 @@
-# Reusable workflow for releasing GitHub Actions
+# Reusable workflow for releasing actions-mn GitHub Actions
+#
+# actions-mn actions always stay on the v1 major tag: @v1 must receive every
+# release, and v2/v3 major tags are never created or moved.
+#
+# The release commit (package.json, package-lock.json and dist/) is never
+# pushed straight to protected main. The workflow tries a direct push only when
+# `direct_push: true` and falls back to a release pull request otherwise; the
+# version tag, v1 major tag and GitHub Release are always created regardless
+# of whether main could be updated.
 #
 # Usage:
 #   jobs:
 #     release:
 #       uses: actions-mn/shared/.github/workflows/release.yml@main
 #       with:
-#         next_version: 'patch'  # major, minor, patch, skip, or explicit x.y.z
+#         next_version: 'patch'  # 1.x.y, minor, patch, or skip
+#       secrets:
+#         release_token: ${{ secrets.METANORMA_CI_PAT_TOKEN }}
 
 name: Release
 
@@ -14,8 +25,8 @@ on:
     inputs:
       next_version:
         description: |
-          Next version. Values: x.y.z, major, minor, patch, skip.
-          Defaults to 'patch'.
+          Next version. Values: 1.x.y, minor, patch, skip.
+          Defaults to 'patch'. The major version is always v1; 'major' is rejected.
         required: false
         type: string
         default: 'patch'
@@ -24,6 +35,14 @@ on:
         required: false
         type: boolean
         default: true
+      direct_push:
+        description: |
+          Attempt to push the release commit directly to main. Requires a token
+          whose actor can bypass branch protection. If the push fails, the
+          workflow falls back to opening a release pull request.
+        required: false
+        type: boolean
+        default: false
       git_user_email:
         description: 'Git user email for commits'
         required: false
@@ -39,9 +58,32 @@ on:
         required: false
         type: string
         default: ''
+    secrets:
+      release_token:
+        description: |
+          Optional PAT or GitHub App token used to push the release branch and
+          tags and to open the release pull request. Defaults to GITHUB_TOKEN.
+          A token other than GITHUB_TOKEN is required for pull_request checks to
+          run on the release pull request and for direct_push to bypass branch
+          protection.
+        required: false
+    outputs:
+      version:
+        description: 'Released version (without leading v)'
+        value: ${{ jobs.release.outputs.version }}
+      tag:
+        description: 'Release tag (v<version>)'
+        value: ${{ jobs.release.outputs.tag }}
+      pr_url:
+        description: 'Release pull request URL, when main was updated via a pull request'
+        value: ${{ jobs.release.outputs.pr_url }}
+      main_updated:
+        description: 'Whether the release commit was pushed directly to main'
+        value: ${{ jobs.release.outputs.main_updated }}
 
 permissions:
   contents: write
+  pull-requests: write
   id-token: write
 
 jobs:
@@ -49,47 +91,79 @@ jobs:
     name: Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.tag.outputs.tag }}
+      pr_url: ${{ steps.main-update.outputs.pr_url }}
+      main_updated: ${{ steps.main-update.outputs.mode == 'direct' }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          token: ${{ secrets.release_token || github.token }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 24
 
       - name: Install dependencies
         run: |
-          for i in {1..3}; do
-            npm ci && break || sleep 10
+          install_ok=false
+          for _ in 1 2 3; do
+            if npm ci; then
+              install_ok=true
+              break
+            fi
+            sleep 10
           done
+          if [ "$install_ok" != true ]; then
+            echo "::error::npm ci failed after 3 attempts"
+            exit 1
+          fi
 
-      - name: Compute next version
+      - name: Compute and validate next version
         id: version
+        env:
+          NEXT_VERSION_INPUT: ${{ inputs.next_version }}
         run: |
           CURRENT=$(node -p "require('./package.json').version")
-          NEXT_INPUT="${{ inputs.next_version }}"
+          if ! [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json version '$CURRENT' is not a valid x.y.z version"
+            exit 1
+          fi
 
           IFS='.' read -r MAJOR MINOR PATCH <<< "$CURRENT"
+          if [ "$MAJOR" != "1" ]; then
+            echo "::error::package.json version $CURRENT is not in the v1 line. actions-mn actions always stay on v1."
+            exit 1
+          fi
 
-          case "$NEXT_INPUT" in
-            major)   NEXT="$((MAJOR + 1)).0.0" ;;
-            minor)   NEXT="$MAJOR.$((MINOR + 1)).0" ;;
-            patch)   NEXT="$MAJOR.$MINOR.$((PATCH + 1))" ;;
+          case "$NEXT_VERSION_INPUT" in
+            major)
+              echo "::error::'major' bumps are not allowed. actions-mn actions always stay on v1; use minor, patch, or an explicit 1.x.y version."
+              exit 1
+              ;;
+            minor)   NEXT="1.$((MINOR + 1)).0" ;;
+            patch)   NEXT="1.$MINOR.$((PATCH + 1))" ;;
             skip)    NEXT="$CURRENT" ;;
-            *)       NEXT="$NEXT_INPUT" ;;
+            *)
+              if ! [[ "$NEXT_VERSION_INPUT" =~ ^1\.[0-9]+\.[0-9]+$ ]]; then
+                echo "::error::Invalid next_version '$NEXT_VERSION_INPUT'. Expected 1.x.y, minor, patch, or skip; versions outside the v1 line are not allowed."
+                exit 1
+              fi
+              NEXT="$NEXT_VERSION_INPUT"
+              ;;
           esac
 
           echo "version=$NEXT" >> "$GITHUB_OUTPUT"
-          echo "version=$NEXT" >> "$GITHUB_STEP_SUMMARY"
-          echo "Releasing: $CURRENT → $NEXT"
+          echo "Releasing: $CURRENT -> $NEXT"
 
       - name: Update package.json version
-        run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          npm version "$VERSION" --no-git-tag-version
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version --ignore-scripts
 
       - name: Build
         run: npm run build
@@ -97,28 +171,111 @@ jobs:
       - name: Run tests
         run: npm test
 
-      - name: Commit and tag
+      - name: Commit release changes
+        id: commit
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          GIT_USER_EMAIL: ${{ inputs.git_user_email }}
+          GIT_USER_NAME: ${{ inputs.git_user_name }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          git config user.email "${{ inputs.git_user_email }}"
-          git config user.name "${{ inputs.git_user_name }}"
-          git add package.json dist
-          git commit -m "chore: release v$VERSION" || echo "No changes to commit"
-          git tag -a "v$VERSION" -m "Release v$VERSION"
-          git push origin main
-          git push origin "v$VERSION"
+          git config user.email "$GIT_USER_EMAIL"
+          git config user.name "$GIT_USER_NAME"
+          git add package.json
+          if [ -f package-lock.json ]; then
+            git add package-lock.json
+          fi
+          if [ -d dist ]; then
+            git add dist
+          fi
+          if git diff --cached --quiet; then
+            echo "No file changes to commit for v$VERSION"
+          else
+            git commit -m "chore: release v$VERSION"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - name: Update major version tag
+      - name: Push version tag
+        id: tag
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          MAJOR=$(echo "$VERSION" | cut -d. -f1)
-          git tag -f "v$MAJOR" "v$VERSION"
-          git push origin "v$MAJOR" --force
-          echo "Updated v$MAJOR → v$VERSION"
+          TAG="v$VERSION"
+          if git rev-parse --quiet --verify "refs/tags/$TAG" >/dev/null; then
+            EXISTING=$(git rev-list -n 1 "refs/tags/$TAG")
+            if [ "$EXISTING" != "$COMMIT" ]; then
+              echo "::error::Tag $TAG already exists at $EXISTING, not at release commit $COMMIT"
+              exit 1
+            fi
+            echo "Tag $TAG already exists at release commit $COMMIT"
+          else
+            git tag -a "$TAG" -m "Release $TAG" "$COMMIT"
+            git push origin "refs/tags/$TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Move v1 major tag
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git tag -f v1 "${TAG}^{commit}"
+          git push origin refs/tags/v1 --force
+          echo "Updated v1 -> $TAG"
+
+      - name: Update main branch
+        id: main-update
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.release_token || github.token }}
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          VERSION: ${{ steps.version.outputs.version }}
+          DIRECT_PUSH: ${{ inputs.direct_push }}
+        run: |
+          BRANCH="release/v$VERSION"
+          if [ "$DIRECT_PUSH" = "true" ]; then
+            if git push origin "$COMMIT:refs/heads/main"; then
+              echo "mode=direct" >> "$GITHUB_OUTPUT"
+              echo "Pushed release commit $COMMIT directly to main"
+              exit 0
+            fi
+            echo "::warning::Direct push to main failed (protected branch or token without bypass); falling back to a release pull request"
+          fi
+
+          git push origin "$COMMIT:refs/heads/$BRANCH" --force-with-lease
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+          PR_NUMBER=$(gh pr list \
+            --repo "$GITHUB_REPOSITORY" \
+            --head "$BRANCH" \
+            --base main \
+            --state open \
+            --json number \
+            --jq '.[0].number // empty')
+          if [ -z "$PR_NUMBER" ]; then
+            BODY_FILE="$RUNNER_TEMP/release-pr-body.md"
+            printf '%s\n' \
+              "Release v$VERSION" \
+              "" \
+              "Automated release commit: package.json, package-lock.json (when present), and dist/." \
+              "" \
+              "Tags v$VERSION and v1 were pushed separately. Merging this pull request brings main up to date with the release." \
+              > "$BODY_FILE"
+            PR_URL=$(gh pr create \
+              --repo "$GITHUB_REPOSITORY" \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: release v$VERSION" \
+              --body-file "$BODY_FILE")
+          else
+            PR_URL=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json url --jq .url)
+          fi
+          echo "mode=pr" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "Release pull request: $PR_URL"
 
       - name: Create GitHub Release
         if: inputs.create_release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.version.outputs.version }}
           name: v${{ steps.version.outputs.version }}
@@ -126,5 +283,12 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.release_token || github.token }}
+
+      # Tags and the GitHub Release are created before this check so that a
+      # protected main can never hide a failed release.
+      - name: Verify main updated or release pull request opened
+        if: steps.main-update.outcome != 'success'
+        run: |
+          echo "::error::Release tags and GitHub Release were created, but main was not updated and no release pull request was opened. Check the Update main branch step above."
+          exit 1

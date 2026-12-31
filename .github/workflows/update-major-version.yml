@@ -1,15 +1,18 @@
-# Reusable workflow for updating major version tags
+# Reusable workflow for updating the actions-mn major version tag
 #
-# This workflow can also be used as a rollback tool by pointing a major version
-# tag to a specific commit or tag.
+# actions-mn actions always stay on v1: @v1 must track the latest release.
+# v2/v3 major tags are never created or moved.
+#
+# This workflow can also be used as a rollback tool by pointing v1 to a
+# specific commit or tag.
 #
 # Usage:
 #   jobs:
 #     update-tag:
 #       uses: actions-mn/shared/.github/workflows/update-major-version.yml@main
 #       with:
-#         major_version: 'v3'
-#         target: 'v3.2.1'
+#         major_version: 'v1'
+#         target: 'v1.2.3'
 
 name: Update Major Version
 
@@ -17,11 +20,11 @@ on:
   workflow_call:
     inputs:
       major_version:
-        description: 'The major version tag to update (e.g., v1, v2, v3)'
+        description: 'The major version tag to update. Only v1 is supported.'
         required: true
         type: string
       target:
-        description: 'The tag or reference to point to'
+        description: 'The tag or reference to point v1 to'
         required: true
         type: string
 
@@ -35,17 +38,39 @@ jobs:
     steps:
       # Note this update workflow can also be used as a rollback tool.
       # For that reason, it's best to pin `actions/checkout` to a known, stable version.
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+
+      - name: Validate inputs
+        env:
+          MAJOR_VERSION: ${{ inputs.major_version }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          if [ "$MAJOR_VERSION" != "v1" ]; then
+            echo "::error::Only the v1 major tag is supported (got '$MAJOR_VERSION'). actions-mn actions always stay on v1."
+            exit 1
+          fi
+          if [ -z "$TARGET" ]; then
+            echo "::error::target is required"
+            exit 1
+          fi
+          if ! git rev-parse --verify --quiet "${TARGET}^{commit}" >/dev/null; then
+            echo "::error::Target '$TARGET' is not a tag, branch, or commit in this repository."
+            exit 1
+          fi
 
       - name: Git config
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Tag new target
-        run: git tag -f ${{ inputs.major_version }} ${{ inputs.target }}
-
-      - name: Push new tag
-        run: git push origin ${{ inputs.major_version }} --force
+      - name: Update v1 tag
+        env:
+          MAJOR_VERSION: ${{ inputs.major_version }}
+          TARGET: ${{ inputs.target }}
+        run: |
+          TARGET_SHA=$(git rev-parse "${TARGET}^{commit}")
+          git tag -f "$MAJOR_VERSION" "$TARGET_SHA"
+          git push origin "refs/tags/$MAJOR_VERSION" --force
+          echo "Updated $MAJOR_VERSION -> $TARGET ($TARGET_SHA)"
