@@ -91,20 +91,25 @@ jobs:
 
 ### release.yml
 
-Reusable workflow for releasing new versions of GitHub Actions. Handles version bumping, building, tagging, and GitHub releases.
+Reusable workflow for releasing new versions of GitHub Actions. Handles version bumping, building, tagging, updating the `v1` major tag, and GitHub releases.
+
+**Version policy:** actions-mn actions always stay on the `v1` major tag so consumers using `@v1` receive every update. Versions outside the `1.x.y` line are rejected, and the `major` bump keyword is not accepted.
 
 **What it does:**
 1. Checks out the repository
 2. Sets up Node.js
 3. Installs dependencies
-4. Gets version from input or package.json
-5. Updates package.json version (if specified)
-6. Runs tests
-7. Builds the action
-8. Commits dist/ changes
-9. Creates and pushes version tag
-10. Updates major version tag (e.g., v3 -> v3.2.1)
-11. Creates GitHub Release (optional)
+4. Computes and validates the next version (must be `1.x.y`; `major` is rejected)
+5. Updates `package.json` and `package-lock.json` version
+6. Builds the action
+7. Runs tests
+8. Commits `package.json`, `package-lock.json` and `dist/` changes
+9. Creates and pushes the version tag (`v1.x.y`)
+10. Moves the `v1` major tag to the new version tag
+11. Updates main: pushes directly only when `direct_push: true` succeeds, otherwise pushes a `release/v1.x.y` branch and opens a release pull request (protected main requires a PR or a bypass actor)
+12. Creates GitHub Release (optional)
+
+The version tag, `v1` major tag and GitHub Release are created independently of updating main, so a protected main never blocks a release. Without a `release_token`, the pull request is opened with `GITHUB_TOKEN`; pull request checks do not run for `GITHUB_TOKEN`-created pull requests, so protected repositories should provide a PAT or GitHub App token via the `release_token` secret (for example the organization secret `METANORMA_CI_PAT_TOKEN`).
 
 **Usage:**
 ```yaml
@@ -113,9 +118,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version to release (e.g., 1.2.0, leave empty to use package.json version)'
+      next_version:
+        description: 'Next version: 1.x.y, minor, patch, or skip'
         required: false
+        default: 'patch'
         type: string
       create_release:
         description: 'Create a GitHub Release'
@@ -125,35 +131,46 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
   id-token: write
 
 jobs:
   release:
     uses: actions-mn/shared/.github/workflows/release.yml@main
     with:
-      version: ${{ inputs.version }}
+      next_version: ${{ inputs.next_version }}
       create_release: ${{ inputs.create_release }}
+    secrets:
+      release_token: ${{ secrets.METANORMA_CI_PAT_TOKEN }}
 ```
 
 **Inputs:**
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
-| `version` | Version to release (empty = use package.json) | No | `''` |
+| `next_version` | Next version: `1.x.y`, `minor`, `patch`, or `skip`. `major` is rejected | No | `patch` |
 | `create_release` | Whether to create a GitHub Release | No | `true` |
+| `direct_push` | Attempt to push the release commit directly to main; requires a token whose actor bypasses branch protection. Falls back to a pull request on failure | No | `false` |
 | `git_user_email` | Git user email for commits | No | `41898282+github-actions[bot]@users.noreply.github.com` |
 | `git_user_name` | Git user name for commits | No | `github-actions[bot]` |
 | `release_body` | Custom release body template | No | `''` |
 
+**Secrets:**
+
+| Secret | Description | Required |
+|--------|-------------|----------|
+| `release_token` | PAT or GitHub App token used for the release branch, tags and pull request. Defaults to `GITHUB_TOKEN` | No |
+
 ### update-major-version.yml
 
-Reusable workflow for updating major version tags. Can also be used as a rollback tool to point a major version tag to a specific commit.
+Reusable workflow for updating the `v1` major version tag. Can also be used as a rollback tool to point `v1` to a specific commit or tag. Only `v1` is accepted; any other major version tag (for example `v2` or `v3`) is rejected.
 
 **What it does:**
 1. Checks out the repository with full history
-2. Configures git user
-3. Force-updates the major version tag to point to the target
-4. Pushes the updated tag
+2. Validates that the major version tag is `v1` and the target exists
+3. Configures git user
+4. Force-updates the `v1` tag to point to the target
+5. Pushes the updated tag
 
 **Usage:**
 ```yaml
@@ -163,12 +180,11 @@ on:
   workflow_dispatch:
     inputs:
       major_version:
-        description: 'The major version tag to update'
+        description: 'The major version tag to update (only v1 is supported)'
         required: true
         type: choice
+        default: v1
         options:
-          - v3
-          - v2
           - v1
       target:
         description: 'The tag or reference to point to'
@@ -190,7 +206,7 @@ jobs:
 
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
-| `major_version` | The major version tag to update (e.g., v1, v2, v3) | Yes | - |
+| `major_version` | The major version tag to update. Only `v1` is supported | Yes | - |
 | `target` | The tag or reference to point to | Yes | - |
 
 ## Setting Up a New actions-mn Action
@@ -271,7 +287,7 @@ jobs:
     needs: lint-test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - uses: ./
       - run: your-command --version
 ```
@@ -304,9 +320,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Version to release (e.g., 1.2.0)'
+      next_version:
+        description: 'Next version: 1.x.y, minor, patch, or skip'
         required: false
+        default: 'patch'
         type: string
       create_release:
         description: 'Create a GitHub Release'
@@ -316,14 +333,17 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
   id-token: write
 
 jobs:
   release:
     uses: actions-mn/shared/.github/workflows/release.yml@main
     with:
-      version: ${{ inputs.version }}
+      next_version: ${{ inputs.next_version }}
       create_release: ${{ inputs.create_release }}
+    secrets:
+      release_token: ${{ secrets.METANORMA_CI_PAT_TOKEN }}
 ```
 
 Create `.github/workflows/update-main-version.yml`:
@@ -335,12 +355,11 @@ on:
   workflow_dispatch:
     inputs:
       major_version:
-        description: 'The major version to update'
+        description: 'The major version tag to update (only v1 is supported)'
         required: true
         type: choice
+        default: v1
         options:
-          - v3
-          - v2
           - v1
       target:
         description: 'The tag or reference to use'
@@ -355,6 +374,28 @@ jobs:
     with:
       major_version: ${{ inputs.major_version }}
       target: ${{ inputs.target }}
+```
+
+Create `.github/dependabot.yml`:
+
+```yaml
+version: 2
+
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor-npm-dependencies:
+        update-types: [minor, patch]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      minor-actions-dependencies:
+        update-types: [minor, patch]
 ```
 
 ### 4. TypeScript Configuration
@@ -408,9 +449,10 @@ Recommended `tsconfig.json` for actions-mn actions:
 
 ### Versioning
 
-- Use semantic versioning for your action
-- Create major version tags (e.g., `v1`, `v2`, `v3`) that point to the latest minor/patch release
-- Update the `uses:` reference in README examples when releasing new major versions
+- actions-mn actions always stay on the `v1` major tag: `v1` points to the latest `1.x.y` release so consumers using `@v1` receive every update
+- Use semantic versioning within the `1.x.y` line; do not create or move `v2`/`v3` major tags
+- Every action reference in documentation and workflows uses `@v1`
+- Add `.github/dependabot.yml` so GitHub Actions pins stay current
 
 ### README Badges
 
